@@ -1,21 +1,45 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { parseWorkbook, blockAt, fmt } from './parser'
-import { HIDDEN_LABS, LAB_COLORS, PERIODS, CLOSED_DATES, CONTACT, iso } from './config'
+import { parseWorkbook, parseConfig, reservasFor, fmt } from './parser'
+import { HIDDEN_LABS, LAB_COLORS, PERIODS as DEFAULT_PERIODS, CLOSED_DATES as DEFAULT_CLOSED, CONTACT, iso } from './config'
 
 const DAY_NAMES = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb']
 const DAY_FULL = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado']
 const isAdmin = new URLSearchParams(window.location.search).has('admin')
 const BASE = import.meta.env.BASE_URL
-const BOUNDS = { min: PERIODS[0].start, max: PERIODS[PERIODS.length - 1].end }
-const clamp = (k) => (k < BOUNDS.min ? BOUNDS.min : k > BOUNDS.max ? BOUNDS.max : k)
 const toDate = (s) => new Date(s + 'T00:00:00')
 const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x }
 const mondayOf = (d) => addDays(d, -((d.getDay() + 6) % 7))
 const fmtDate = (s) => toDate(s).toLocaleDateString('es-CR', { day: 'numeric', month: 'long' })
 const shortDate = (d) => d.toLocaleDateString('es-CR', { day: 'numeric', month: 'short' })
-const inPeriod = (k) => PERIODS.find((p) => k >= p.start && k <= p.end)
 
+// Carga configuracion.xlsx (períodos, feriados, reservas); si no existe usa los valores de config.js
 export default function App() {
+  const [cfg, setCfg] = useState(null)
+  const [ver, setVer] = useState(0)
+  const apply = (p) => {
+    setCfg({
+      periods: p?.periods.length ? p.periods : DEFAULT_PERIODS,
+      closed: p?.closed ?? DEFAULT_CLOSED,
+      reservas: p?.reservas ?? { items: [], warnings: [] },
+    })
+    setVer((v) => v + 1)
+  }
+  useEffect(() => {
+    fetch(BASE + 'configuracion.xlsx', { cache: 'no-cache' })
+      .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject()))
+      .then((b) => apply(parseConfig(b)))
+      .catch(() => apply(null))
+  }, [])
+  const onConfigFile = async (f) => { if (f) apply(parseConfig(await f.arrayBuffer())) }
+  if (!cfg) return <div className="page"><p className="empty">Cargando…</p></div>
+  return <Main key={ver} cfg={cfg} onConfigFile={onConfigFile} />
+}
+
+function Main({ cfg, onConfigFile }) {
+  const { periods: PERIODS, closed: CLOSED_DATES, reservas } = cfg
+  const BOUNDS = { min: PERIODS[0].start, max: PERIODS[PERIODS.length - 1].end }
+  const clamp = (k) => (k < BOUNDS.min ? BOUNDS.min : k > BOUNDS.max ? BOUNDS.max : k)
+  const inPeriod = (k) => PERIODS.find((p) => k >= p.start && k <= p.end)
   const [now, setNow] = useState(new Date())
   const [date, setDate] = useState(() => {
     const t = new Date(); t.setHours(0, 0, 0, 0)
@@ -41,7 +65,7 @@ export default function App() {
     const file = period?.file
     if (!file) return
     if (cache.current[file]) { setRaw(cache.current[file]); return }
-    fetch(BASE + file)
+    fetch(BASE + file, { cache: 'no-cache' })
       .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject()))
       .then((b) => { const p = parseWorkbook(b); cache.current[file] = p; setRaw(p); setError('') })
       .catch(() => setError('No se pudo cargar el horario de este período.'))
@@ -89,11 +113,21 @@ export default function App() {
   const weekLabel = `${shortDate(monday)} – ${shortDate(addDays(monday, days.length - 1))}`
   const isNow = (s) => k === todayK && nowMin >= s.start && nowMin < s.end
 
+  // Clases (Ocupado) + reservas (Reservado) de un laboratorio en el día elegido
+  const blocksOf = (l) => [
+    ...(l.busy[day] || []).map((b) => ({ ...b, type: 'class' })),
+    ...reservasFor(reservas.items, l.id, k).map((r) => ({ code: r.detail || 'Reservado', start: r.start, end: r.end, type: 'reserva' })),
+  ].sort((x, y) => x.start - y.start)
+  const getBlock = (l, s) => {
+    const bs = blocksOf(l).filter((b) => b.start < s.end && b.end > s.start)
+    return bs.find((b) => b.type === 'class') || bs[0]
+  }
+
   // "Disponibles ahora": labs libres a la hora del dispositivo, en el día elegido
   const open = slots.length ? slots[0].start : 0
   const close = slots.length ? slots[slots.length - 1].end : 0
   const freeList = visible
-    .map((l, i) => ({ l, i, blocks: l.busy[day] || [] }))
+    .map((l, i) => ({ l, i, blocks: blocksOf(l) }))
     .filter(({ blocks }) => !blocks.some((b) => b.start <= nowMin && b.end > nowMin))
     .map((x) => ({ ...x, until: (x.blocks.find((b) => b.start > nowMin) || { start: close }).start }))
 
@@ -121,6 +155,17 @@ export default function App() {
           <span> {override ? `Cambiar archivo (actual: ${fileName})` : 'Probar otro Excel de horarios (.xlsx)'}</span>
         </label>
       )}
+      {isAdmin && (
+        <>
+          <label className="upload">
+            <input type="file" accept=".xlsx,.xls" onChange={(e) => { onConfigFile(e.target.files[0]); e.target.value = '' }} />
+            <span>📅 Probar otro Excel de configuración · reservas cargadas: {reservas.items.length}</span>
+          </label>
+          {reservas.warnings.length > 0 && (
+            <div className="notice"><span><b>Avisos en la configuración:</b>{reservas.warnings.map((w) => <div key={w}>{w}</div>)}</span></div>
+          )}
+        </>
+      )}
       {error && <p className="error">{error}</p>}
 
       {todayOut && (
@@ -131,8 +176,8 @@ export default function App() {
       )}
 
       <div className="notice" role="note">
-         <span><b>Los horarios pueden estar sujetos a cambios.</b> Esta página se basa únicamente en el horario de clases y
-        <b> no conoce las reservas</b> de laboratorios: un laboratorio “libre” podría estar reservado.</span>
+         <span><b>Los horarios y reservas pueden estar sujetos a cambios.</b> Esta página se basa en el horario de clases y en las
+        reservas registradas por la escuela; puede haber reservas que aún no aparezcan.</span>
       </div>
 
       {period && <p className="period">{period.name} · hasta el {fmtDate(period.end)}{period.allFree && ' · sin clases: todos los laboratorios libres'}</p>}
@@ -194,13 +239,14 @@ export default function App() {
                   <small>{l.capacity ? `${l.capacity} personas` : `Lab ${i + 1}`}{/interactivo/i.test(l.title) ? ' · Interactivo' : ''}</small>
                 </div>
               ))}
-              {slots.map((s) => <Row key={s.start} s={s} labs={visible} day={day} now={isNow(s)} />)}
+              {slots.map((s) => <Row key={s.start} s={s} labs={visible} now={isNow(s)} getBlock={getBlock} />)}
             </div>
           )}
 
           <footer className="legend">
             <span><i className="dot free" /> Libre · disponible para estudiantes</span>
             <span><i className="dot busy" /> Ocupado · clase en curso</span>
+            <span><i className="dot resv" /> Reservado · uso reservado</span>
           </footer>
         </>
       )}
@@ -227,15 +273,15 @@ function HeroImg() {
   return ok ? <img className="hero-img" src={BASE + 'header.jpeg'} alt="Laboratorio de computadores" onError={() => setOk(false)} /> : null
 }
 
-function Row({ s, labs, day, now }) {
+function Row({ s, labs, now, getBlock }) {
   return (
     <>
       <div className={'cell hora' + (now ? ' now' : '')}>{fmt(s.start)} – {fmt(s.end)}</div>
       {labs.map((l) => {
-        const b = blockAt(l, day, s)
+        const b = getBlock(l, s)
         return b ? (
-          <div key={l.id} className={'cell busy' + (now ? ' now' : '')}>
-            <b><i className="dot busy" />Ocupado</b>
+          <div key={l.id} className={'cell ' + (b.type === 'reserva' ? 'resv' : 'busy') + (now ? ' now' : '')}>
+            <b><i className={'dot ' + (b.type === 'reserva' ? 'resv' : 'busy')} />{b.type === 'reserva' ? 'Reservado' : 'Ocupado'}</b>
             <strong>{b.code}</strong>
             <small>{fmt(b.start)} – {fmt(b.end)}</small>
           </div>

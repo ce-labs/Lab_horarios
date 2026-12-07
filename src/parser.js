@@ -55,3 +55,130 @@ export function parseWorkbook(buffer) {
 /** Bloque que ocupa el laboratorio en ese día y franja (o undefined si está libre) */
 export const blockAt = (lab, day, slot) =>
   (lab.busy[day] || []).find((b) => b.start < slot.end && b.end > slot.start)
+
+// ---------- Reservas (public/reservas.xlsx) ----------
+const pad = (n) => String(n).padStart(2, '0')
+const toISO = (y, m, d) => `${y}-${pad(m)}-${pad(d)}`
+const weekdayOf = (k) => (new Date(k + 'T00:00:00').getDay() + 6) % 7
+
+function parseDate(v) {
+  if (v == null || v === '') return null
+  if (typeof v === 'number') { // número de serie de Excel (días desde 30/12/1899)
+    const d = new Date(Date.UTC(1899, 11, 30) + Math.floor(v) * 86400000)
+    return toISO(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate())
+  }
+  const s = String(v).trim()
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/)
+  if (m) return toISO(+m[1], +m[2], +m[3])
+  m = s.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/)
+  if (m) return toISO(+m[3] < 100 ? 2000 + +m[3] : +m[3], +m[2], +m[1]) // día/mes/año
+  return null
+}
+
+function parseTime(v) {
+  if (v == null || v === '') return null
+  if (typeof v === 'number') return v >= 0 && v <= 1 ? Math.round(v * 1440) : null
+  const m = String(v).trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap])?\.?\s*m?\.?$/i)
+  if (!m) return null
+  let h = +m[1]
+  const ap = (m[3] || '').toLowerCase()
+  if (ap === 'p' && h < 12) h += 12
+  if (ap === 'a' && h === 12) h = 0
+  return h * 60 + +m[2]
+}
+
+/** Lee reservas.xlsx → { items, warnings } */
+export function parseReservas(buffer) {
+  const items = []
+  const warnings = []
+  try {
+    const wb = buffer.SheetNames ? buffer : XLSX.read(buffer, { type: 'array' })
+    const name = wb.SheetNames.find((n) => norm(n) === 'RESERVAS') || wb.SheetNames[0]
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: null, raw: true })
+    const h = rows.findIndex((r) => norm(r[0]).startsWith('LABORATORIO'))
+    if (h < 0) return { items, warnings: ['No se encontró la fila de encabezados (la primera columna debe ser "Laboratorio").'] }
+    rows.slice(h + 1).forEach((r, i) => {
+      const n = h + i + 2 // número de fila en Excel
+      if (r.slice(0, 8).every((v) => v == null || String(v).trim() === '')) return
+      const [lab, rep, d1, d2, dia, t1, t2, det, act] = r
+      if (norm(act) === 'NO') return
+      const err = (m) => warnings.push(`Fila ${n}: ${m}`)
+      const labId = String(lab ?? '').trim().toUpperCase()
+      const rp = norm(rep)
+      const type = rp.startsWith('SEMANAL') ? 'weekly' : rp.startsWith('UNICA') ? 'once' : null
+      const from = parseDate(d1)
+      const to = parseDate(d2)
+      const start = parseTime(t1)
+      const end = parseTime(t2)
+      if (!labId) return err('falta el laboratorio.')
+      if (!type) return err('"Repetición" debe ser "Única vez" o "Semanal".')
+      if (!from) return err('fecha de inicio inválida.')
+      if (type === 'weekly' && !to) return err('falta la fecha fin de la reserva semanal.')
+      if (type === 'weekly' && to < from) return err('la fecha fin es anterior a la fecha de inicio.')
+      if (start == null || end == null || end <= start) return err('horas inválidas (la hora fin debe ser mayor que la de inicio).')
+      let wd = null
+      if (type === 'weekly') {
+        if (norm(dia)) { wd = DAYS.indexOf(norm(dia).split(' ')[0]); if (wd < 0) return err('día de la semana inválido.') }
+        else wd = weekdayOf(from)
+      }
+      items.push({ lab: labId === 'TODOS' ? '*' : labId, type, from, to: type === 'weekly' ? to : from, wd, start, end, detail: String(det ?? '').trim() })
+    })
+  } catch {
+    warnings.push('No se pudo leer el archivo de reservas.')
+  }
+  return { items, warnings }
+}
+
+/** Reservas de un laboratorio en una fecha (AAAA-MM-DD) */
+export const reservasFor = (items, labId, k) =>
+  items
+    .filter((r) => (r.lab === '*' || r.lab === labId) && k >= r.from && k <= r.to && (r.type === 'once' || r.wd === weekdayOf(k)))
+    .map((r) => ({ start: r.start, end: r.end, detail: r.detail }))
+
+/** Lee configuracion.xlsx (hojas Períodos, Feriados, Reservas) → { periods, closed, reservas } */
+export function parseConfig(buffer) {
+  const warnings = []
+  const periods = []
+  let closed = null
+  let reservas = { items: [], warnings: [] }
+  try {
+    const wb = XLSX.read(buffer, { type: 'array' })
+    const sheet = (key) => wb.SheetNames.find((n) => norm(n).startsWith(key))
+    const table = (key, first) => {
+      const n = sheet(key)
+      if (!n) return null
+      const rows = XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, defval: null, raw: true })
+      const h = rows.findIndex((r) => norm(r[0]).startsWith(first))
+      if (h < 0) { warnings.push(`Hoja "${n}": no se encontró la fila de encabezados.`); return [] }
+      return rows.slice(h + 1).map((r, i) => ({ r, n: h + i + 2 })).filter(({ r }) => r.some((v) => v != null && String(v).trim() !== ''))
+    }
+    for (const { r, n } of table('PERIODO', 'NOMBRE') || []) {
+      const [name, d1, d2, tipo, file] = r
+      const start = parseDate(d1)
+      const end = parseDate(d2)
+      if (!start || !end || end < start) { warnings.push(`Períodos, fila ${n}: fechas inválidas.`); continue }
+      periods.push({ name: String(name ?? '').trim() || 'Período', start, end, file: String(file ?? '').trim() || 'horarios.xlsx', allFree: norm(tipo).startsWith('SIN') })
+    }
+    periods.sort((a, b) => (a.start < b.start ? -1 : 1))
+    const fer = table('FERIADO', 'FECHA')
+    if (fer) {
+      closed = {}
+      for (const { r, n } of fer) {
+        const from = parseDate(r[0])
+        const to = r[1] != null && r[1] !== '' ? parseDate(r[1]) : from
+        if (!from || !to || to < from) { warnings.push(`Feriados, fila ${n}: fechas inválidas.`); continue }
+        const reason = String(r[2] ?? '').trim() || 'Laboratorios cerrados'
+        const d = new Date(from + 'T00:00:00')
+        for (let c = 0; c < 400; c++, d.setDate(d.getDate() + 1)) {
+          const k = toISO(d.getFullYear(), d.getMonth() + 1, d.getDate())
+          if (k > to) break
+          closed[k] = reason
+        }
+      }
+    }
+    if (sheet('RESERVA')) reservas = parseReservas(wb)
+  } catch {
+    warnings.push('No se pudo leer el archivo de configuración.')
+  }
+  return { periods, closed, reservas: { items: reservas.items, warnings: [...warnings, ...reservas.warnings] } }
+}
