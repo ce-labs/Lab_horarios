@@ -3,6 +3,8 @@ export const HIDDEN_LABS = ['F4-02']
 // Colores de los puntos de cada laboratorio (en orden de aparición).
 export const LAB_COLORS = ['#3b82f6', '#a855f7', '#22c55e', '#f59e0b', '#ec4899', '#14b8a6']
 
+// VALORES POR DEFECTO. Normalmente se definen en public/configuracion.xlsx (hojas Períodos y Feriados);
+// estos solo se usan si ese archivo no existe o no tiene datos.
 // Períodos en que los laboratorios están abiertos (fechas AAAA-MM-DD, inclusive), en orden cronológico.
 // file:    Excel de ese período dentro de public/
 // allFree: true = sin clases, todos los laboratorios se muestran disponibles
