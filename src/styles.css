@@ -65,3 +65,9 @@ h1{margin:0;font-size:1.4rem;letter-spacing:.5px}.top p{margin:0;color:var(--mut
   .hero{grid-template-columns:1fr;text-align:center}.hero-img{max-height:240px}
   .weeklabel{font-size:.8rem}
 }
+
+/* ---- reservas ---- */
+.cell.resv{background:#fff1cf;color:#8a5a00}
+.dot.resv{background:#f0a500}
+.cell strong{overflow-wrap:anywhere}
+.notice div{margin-top:2px}
